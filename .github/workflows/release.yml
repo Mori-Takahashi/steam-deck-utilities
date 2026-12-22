@@ -2,15 +2,19 @@ name: Main
 
 on: push
 
+# Forks get a read-only token by default, creating releases needs write access.
+permissions:
+  contents: write
+
 env:
-  release_name: 2.0-${{github.run_number}}
+  release_name: 2.3.0-${{github.run_number}}
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - uses: awalsh128/cache-apt-pkgs-action@latest
         with:
@@ -18,7 +22,7 @@ jobs:
           version: 1.0
 
       - name: Setup Go
-        uses: actions/setup-go@v3
+        uses: actions/setup-go@v5
         with:
           go-version: '^1.21.x'
           check-latest: true
@@ -28,11 +32,14 @@ jobs:
         run: |
           go mod tidy
 
+      - name: Test
+        run: go test ./...
+
       - name: Build
         run: GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o cryo_utilities ./cmd/cryoutilities
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: ${{env.release_name}}
           path: cryo_utilities
@@ -43,38 +50,31 @@ jobs:
     if: github.ref == 'refs/heads/main'
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Download Artifact
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         id: download
         with:
           name: ${{env.release_name}}
-
-      - name: Install Hub Package
-        run: sudo apt-get install -y hub
 
       - name: Generate Checksum
         run: md5sum cryo_utilities > cu.md5
 
       - name: Delete Previous Latest Release
-        uses: dev-drprasad/delete-tag-and-release@v0.2.1
-        with:
-          tag_name: latest
-          delete_release: true
-          repo: ${{ github.repository }}
+        run: gh release delete latest --cleanup-tag --yes || echo "No previous latest release"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create Unique Release
         shell: bash
-        run: hub release create ${{ env.release_name }} -m ${{ env.release_name }} -a cryo_utilities -a cu.md5
+        run: gh release create "$release_name" cryo_utilities cu.md5 --title "$release_name" --generate-notes --target "$GITHUB_SHA"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create Latest Release
         shell: bash
-        run: hub release create latest -m latest -a cryo_utilities -a cu.md5
+        run: gh release create latest cryo_utilities cu.md5 --title latest --notes "Build $release_name" --target "$GITHUB_SHA"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -84,28 +84,21 @@ jobs:
     if: github.ref == 'refs/heads/develop'
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Download Artifact
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         id: download
         with:
           name: ${{env.release_name}}
 
-      - name: Install Hub Package
-        run: sudo apt-get install -y hub
-
       - name: Delete Previous Develop Release
-        uses: dev-drprasad/delete-tag-and-release@v0.2.1
-        with:
-          tag_name: develop
-          delete_release: true
-          repo: ${{ github.repository }}
+        run: gh release delete develop --cleanup-tag --yes || echo "No previous develop release"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create Develop Release
         shell: bash
-        run: hub release create develop -m develop -a cryo_utilities
+        run: gh release create develop cryo_utilities --title develop --notes "Build $release_name" --prerelease --target "$GITHUB_SHA"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

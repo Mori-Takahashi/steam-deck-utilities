@@ -1,5 +1,41 @@
 # Tweak Explanation
 
+## Overview (SteamOS 3.6+)
+
+| Setting | Status on current SteamOS | Label |
+|---|---|---|
+| Swap file size (16GB) | Overflow behind zram, harmless if you have the space | Recommended |
+| Swappiness | Keep **60** with zram, **1** without zram | Recommended |
+| Transparent Hugepages `always` | **Already the SteamOS default** (kernel config) | Recommended |
+| Shared Memory in THP `advise` | **Already the SteamOS default** | Recommended |
+| Compaction Proactiveness `0` | Benefit unproven with current kernels (MGLRU, zram) | EXPERIMENTAL |
+| Hugepage Defragmentation `0` | Benefit unproven with current kernels | EXPERIMENTAL |
+| Page Lock Unfairness `1` | Benefit unproven with current kernels | EXPERIMENTAL |
+| zram page-cluster `0` | Arch Wiki zram tuning, not measured on the Deck | EXPERIMENTAL |
+| Swappiness `180` with zram | Arch Wiki zram tuning, not measured on the Deck | EXPERIMENTAL |
+| CPU scheduler `scx_lavd` | Shipped by SteamOS but disabled | EXPERIMENTAL |
+
+**EXPERIMENTAL** means: there are no current measurements showing a benefit on the Deck. It may help, do nothing, or
+make things worse. Never apply several at once; change one thing, play the same scene again, and compare (MangoHud
+frametime graph). The "Recommended" button never applies experimental settings; "Stock" reverts all of them.
+
+## zram (SteamOS 3.6+)
+
+### What It Is
+
+zram is a compressed swap device that lives in RAM. SteamOS creates one with half the RAM size, `zstd` compression
+and priority 100, so the kernel uses it **before** the swap file on the SSD (priority -1).
+
+### What This Means for the Tweaks Below
+
+* The swap file is now only an overflow for when RAM *and* zram are full. A large swap file is still a safety net
+  for very memory-hungry games, but it matters much less than before.
+* A swappiness of 1 tells the kernel to avoid swap almost entirely, which also means avoiding zram. With zram the
+  recommended value is Valve's default of 60.
+* Resizing the swap file must not use `swapoff -a`, which would also disable zram. CryoUtilities 2.3.0+ only disables
+  the swap file itself.
+
+
 ## Swap Size
 
 ### What It Is
@@ -34,6 +70,10 @@ sudo swapon /home/swapfile
 
 ## Swappiness
 
+> **SteamOS 3.6+ with zram:** keep the default of **60** (recommended). **180** is the value the Arch Wiki suggests
+> for zram setups and is offered as **EXPERIMENTAL**. The recommendation of **1** below only applies to systems
+> without zram.
+
 ### What It Does
 
 Also from the [Arch Wiki](https://wiki.archlinux.org/title/swap#Swappiness):
@@ -66,6 +106,9 @@ echo VALUE | sudo tee /proc/sys/vm/swappiness
 
 ## Transparent Hugepages
 
+> **SteamOS 3.6+:** `always` is already the default (the kernel is built with `CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS`),
+> so there is nothing to change.
+
 ### What It Does
 
 From an [excellent writeup by Emin here](https://xeome.github.io/notes/Transparent-Huge-Pages/):
@@ -89,6 +132,8 @@ echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
 
 ## Shared Memory in Transparent Hugepages
 
+> **SteamOS 3.6+:** `advise` is already the default, so there is nothing to change.
+
 ### What It Does
 
 As per [the kernel docs](https://www.kernel.org/doc/html/next/admin-guide/mm/transhuge.html#hugepages-in-tmpfs-shmem):
@@ -108,7 +153,11 @@ For the same reasons as enabling hugepages, this can reduce some latency in memo
 echo advise | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled
 ```
 
-## Compaction Proactiveness
+## Compaction Proactiveness (EXPERIMENTAL)
+
+> These tweaks were measured on SteamOS 3.4 with kernel 5.13. Current SteamOS kernels use MGLRU and zram,
+> and there are no new measurements. That is why they are labeled experimental and no longer applied by
+> "Recommended".
 
 ### What It Does
 
@@ -131,7 +180,11 @@ gaming, so it's best to disable it.
 echo 0 | sudo tee /proc/sys/vm/compaction_proactiveness
 ```
 
-## Hugepage Defragmentation
+## Hugepage Defragmentation (EXPERIMENTAL)
+
+> These tweaks were measured on SteamOS 3.4 with kernel 5.13. Current SteamOS kernels use MGLRU and zram,
+> and there are no new measurements. That is why they are labeled experimental and no longer applied by
+> "Recommended".
 
 ### What It Does
 
@@ -147,7 +200,11 @@ See the reasons for disabling proactive compaction.
 echo 0 | sudo tee /sys/kernel/mm/transparent_hugepage/khugepaged/defrag
 ```
 
-## Page Lock Unfairness
+## Page Lock Unfairness (EXPERIMENTAL)
+
+> These tweaks were measured on SteamOS 3.4 with kernel 5.13. Current SteamOS kernels use MGLRU and zram,
+> and there are no new measurements. That is why they are labeled experimental and no longer applied by
+> "Recommended".
 
 ### What It Does
 
@@ -168,10 +225,62 @@ when they shouldn't.
 echo 1 | sudo tee /proc/sys/vm/page_lock_unfairness
 ```
 
+## zram Page Cluster (EXPERIMENTAL)
+
+### What It Does
+
+`vm.page-cluster` controls how many pages are read from swap at once (2^n pages, default 3 = 8 pages). Reading ahead
+helps on slow disks, but zram has no seek time, so the [Arch Wiki](https://wiki.archlinux.org/title/Zram) suggests 0.
+
+### How It's Done
+
+```bash
+echo 0 | sudo tee /proc/sys/vm/page-cluster
+```
+
+## CPU Scheduler: scx_lavd (EXPERIMENTAL)
+
+### What It Does
+
+[sched_ext](https://docs.kernel.org/scheduler/sched-ext.html) lets the kernel load a CPU scheduler as a BPF program.
+`scx_lavd` (Latency-criticality Aware Virtual Deadline) was developed by Igalia for Valve, specifically for gaming on
+the Steam Deck. It prioritizes tasks that are latency-critical, for example the game's render thread.
+
+SteamOS ships it with a preconfigured `scx.service` (`/etc/default/scx`) but leaves it **disabled**. Results vary per
+game, which is why it is experimental.
+
+### How It's Done
+
+```bash
+sudo systemctl enable --now scx.service    # enable
+sudo systemctl disable --now scx.service   # back to the SteamOS default
+cat /sys/kernel/sched_ext/state /sys/kernel/sched_ext/root/ops   # verify
+```
+
+## ntsync (no tweak needed)
+
+SteamOS 3.7.20+ ships the `ntsync` kernel driver, which implements Windows synchronization primitives in the kernel
+and lowers CPU overhead in some games. Nothing has to be configured on the system side; the Proton version decides:
+
+* **GE-Proton10-10 or newer** uses ntsync automatically.
+* **Proton 11** (Wine 11) supports ntsync.
+
+The *Status* tab shows whether your Proton versions can use it. Update GE-Proton with ProtonUp-Qt.
+
+## Not Included on Purpose
+
+These come up often but are **not** part of CryoUtilities, because the risk is too high or the benefit too small:
+
+* **BIOS unlocking, undervolting, GPU/APU overclocking:** can cause crashes, data loss or a device that no longer
+  boots. Not covered by warranty.
+* **`mitigations=off`:** removes protection against CPU security vulnerabilities for a small gain.
+* **Changing the NVMe I/O scheduler:** SteamOS already uses `none`, which is ideal for NVMe drives.
+
 ## Sources
 
 Some wording and general sanity checks were provided by [Emin](https://github.com/xeome), who is likely to be a big
 contributor going forward, given his interest in low-level Linux optimizations.
 
 The rest is provided by [the Arch Wiki](https://wiki.archlinux.org), [Phoronix](https://www.phoronix.com),
+[the sched_ext docs](https://docs.kernel.org/scheduler/sched-ext.html),
 [kernel docs](https://docs.kernel.org) and various bits of knowledge that I've gathered over the years.

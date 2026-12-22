@@ -64,7 +64,7 @@ func (app *Config) makeUI() {
 	)
 
 	// Create and size a Fyne window
-	CryoUtils.MainWindow.Resize(fyne.NewSize(700, 410))
+	CryoUtils.MainWindow.Resize(fyne.NewSize(760, 480))
 	CryoUtils.MainWindow.SetFixedSize(true)
 	CryoUtils.MainWindow.SetMaster()
 }
@@ -73,15 +73,23 @@ func (app *Config) mainUI() {
 	// Create heading section
 	tabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("Home", theme.HomeIcon(), app.homeTab()),
+		container.NewTabItemWithIcon("Status", theme.InfoIcon(), app.statusTab()),
 		container.NewTabItemWithIcon("Swap", theme.MailReplyAllIcon(), app.swapTab()),
-		container.NewTabItemWithIcon("Memory", theme.ComputerIcon(), app.memoryTab()),
+		container.NewTabItemWithIcon("Tweaks", theme.ComputerIcon(), app.tweaksTab()),
 		container.NewTabItemWithIcon("Storage", theme.StorageIcon(), app.storageTab()),
 		container.NewTabItemWithIcon("VRAM", theme.ViewFullScreenIcon(), app.vramTab()),
+		container.NewTabItemWithIcon("Software", theme.DownloadIcon(), app.softwareTab()),
 	)
 	tabs.SetTabLocation(container.TabLocationTop)
+	tabs.OnSelected = func(item *container.TabItem) {
+		app.StatusVisible = item.Text == "Status"
+		if app.StatusVisible {
+			go app.refreshStatusContent()
+		}
+	}
+	app.startStatusAutoRefresh()
 
-	finalContent := container.NewVBox(tabs)
-	app.MainWindow.SetContent(finalContent)
+	app.MainWindow.SetContent(tabs)
 }
 
 func (app *Config) authUI() {

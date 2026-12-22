@@ -6,9 +6,9 @@ cd
 mkdir .cryo_utilities
 cd .cryo_utilities
 ```
-2. Go to [the releases page](https://github.com/CryoByte33/steam-deck-utilities/releases/tag/latest) and download cryo_utilities.
-3. Go to [launcher.sh](https://github.com/CryoByte33/steam-deck-utilities/blob/main/launcher.sh), right click on "Raw" and "Save Link As" to the downloads folder.
-4. Go to [icon.png](https://github.com/CryoByte33/steam-deck-utilities/blob/main/icon.png), right click on "Raw" and "Save Link As" to the downloads folder naming it `cryo-utilities.png`.
+2. Go to [the releases page](https://github.com/Mori-Takahashi/steam-deck-utilities/releases/tag/latest) and download cryo_utilities.
+3. Go to [launcher.sh](https://github.com/Mori-Takahashi/steam-deck-utilities/blob/main/launcher.sh), right click on "Raw" and "Save Link As" to the downloads folder.
+4. Go to [icon.png](https://github.com/Mori-Takahashi/steam-deck-utilities/blob/main/icon.png), right click on "Raw" and "Save Link As" to the downloads folder naming it `cryo-utilities.png`.
 5. Move all 3 downloaded files to `/home/deck/.cryo_utilities`.
 6. Open Konsole and paste the entire block below, then press Enter/Return:
 ```bash
@@ -20,7 +20,7 @@ rm -rf "$HOME"/Desktop/CryoUtilitiesUninstall.desktop 2>/dev/null
 echo '#!/usr/bin/env xdg-open
 [Desktop Entry]
 Name=Uninstall CryoUtilities
-Exec=curl https://raw.githubusercontent.com/CryoByte33/steam-deck-utilities/main/uninstall.sh | bash -s --
+Exec=curl https://raw.githubusercontent.com/Mori-Takahashi/steam-deck-utilities/main/uninstall.sh | bash -s --
 Icon=delete
 Terminal=false
 Type=Application
@@ -41,7 +41,7 @@ mkdir -p "$HOME"/.local/share/applications
 echo '#!/usr/bin/env xdg-open
 [Desktop Entry]
 Name=Update CryoUtilities
-Exec=curl https://raw.githubusercontent.com/CryoByte33/steam-deck-utilities/main/install.sh | bash -s --
+Exec=curl https://raw.githubusercontent.com/Mori-Takahashi/steam-deck-utilities/main/install.sh | bash -s --
 Icon=bittorrent-sync
 Terminal=false
 Type=Application
@@ -51,7 +51,7 @@ rm -rf "$HOME"/.local/share/applications/CryoUtilitiesUninstall.desktop 2>/dev/n
 echo '#!/usr/bin/env xdg-open
 [Desktop Entry]
 Name=CryoUtilities - Uninstall
-Exec=curl https://raw.githubusercontent.com/CryoByte33/steam-deck-utilities/main/uninstall.sh | bash -s --
+Exec=curl https://raw.githubusercontent.com/Mori-Takahashi/steam-deck-utilities/main/uninstall.sh | bash -s --
 Icon=delete
 Terminal=false
 Type=Application
@@ -73,7 +73,7 @@ rm -rf "$HOME"/.local/share/applications/UpdateCryoUtilities.desktop 2>/dev/null
 echo '#!/usr/bin/env xdg-open
 [Desktop Entry]
 Name=CryoUtilities - Update
-Exec=curl https://raw.githubusercontent.com/CryoByte33/steam-deck-utilities/main/install.sh | bash -s --
+Exec=curl https://raw.githubusercontent.com/Mori-Takahashi/steam-deck-utilities/main/install.sh | bash -s --
 Icon=bittorrent-sync
 Terminal=false
 Type=Application

@@ -21,6 +21,12 @@ if zenity --question --title="Disclaimer" --text="This script will uninstall Cry
     # Revert everything to stock
     sudo bash "$HOME"/.cryo_utilities/cryo_utilities stock
   fi
+  # Remove the DisplayLink login check if it belongs to the copy inside CryoUtilities.
+  # The DisplayLink driver itself stays installed; use "Open manager" -> uninstall before this if you want it gone.
+  if grep -qs "/.cryo_utilities/displaylink/" "$HOME/.config/autostart/displaylink-check.desktop"; then
+    rm -f "$HOME/.config/autostart/displaylink-check.desktop"
+  fi
+
   # Delete install directory
   rm -rf "$HOME/.cryo_utilities"
 

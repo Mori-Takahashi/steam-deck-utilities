@@ -17,17 +17,26 @@
 package internal
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 )
 
 // ChangeSwapSizeCLI Change the swap file size to the specified size in GB
 func ChangeSwapSizeCLI(size int, isUI bool) error {
+	// Skip the expensive rewrite if the swap file already has the requested size and is active.
+	if location, err := getSwapFileLocation(); err == nil && isSwapFileActive(location) {
+		if current, err := getSwapFileSize(); err == nil && current == int64(size)*int64(GigabyteMultiplier) {
+			CryoUtils.InfoLog.Println("Swap file already has a size of", size, "GB, skipping resize.")
+			return nil
+		}
+	}
+
 	// Refresh creds if running with UI
 	if isUI {
 		renewSudoAuth()
 	}
-	// Disable swap temporarily
+	// Disable the swap file temporarily (zram stays active)
 	err := disableSwap()
 	if err != nil {
 		return err
@@ -51,133 +60,99 @@ func ChangeSwapSizeCLI(size int, isUI bool) error {
 	}
 
 	// Initialize new swap file
-	err = initNewSwapFile()
-	if err != nil {
-		return err
-	}
-	return nil
+	return initNewSwapFile()
 }
 
-func UseRecommendedSettings() error {
-	// Change swap
-	CryoUtils.InfoLog.Println("Starting swap file resize...")
+// getRecommendedSwapSizeForDevice returns the recommended swap size in GB that fits on this device.
+func getRecommendedSwapSizeForDevice() (int, error) {
 	availableSpace, err := getFreeSpace("/home")
 	if err != nil {
+		return 0, err
+	}
+	currentSwapSize, _ := getSwapFileSize()
+	if availableSpace+currentSwapSize >= RecommendedSwapSizeBytes+int64(SpaceOverhead) {
+		return RecommendedSwapSize, nil
+	}
+
+	availableSizes, err := getAvailableSwapSizes()
+	if err != nil {
+		return 0, err
+	}
+	// Get the last (largest) entry in the availableSizes list
+	size, err := strconv.Atoi(strings.Fields(availableSizes[len(availableSizes)-1])[0])
+	if err != nil {
+		return 0, err
+	}
+	// Never create a swap file larger than the recommendation automatically.
+	if size > RecommendedSwapSize {
+		size = RecommendedSwapSize
+	}
+	return size, nil
+}
+
+// UseRecommendedSettings applies all non-experimental recommendations.
+func UseRecommendedSettings() error {
+	CryoUtils.InfoLog.Println("Starting swap file resize...")
+	size, err := getRecommendedSwapSizeForDevice()
+	if err != nil {
 		return err
 	}
-	if availableSpace < RecommendedSwapSizeBytes {
-		size := 1
-		var availableSizes []string
-		availableSizes, err = getAvailableSwapSizes()
-		if err != nil {
+	err = ChangeSwapSizeCLI(size, true)
+	if err != nil {
+		return err
+	}
+
+	swappiness := getRecommendedSwappiness()
+	CryoUtils.InfoLog.Println("Swap file done, setting swappiness to", swappiness, "(zram active:", isZramActive(), ")")
+	err = ChangeSwappiness(swappiness)
+	if err != nil {
+		return err
+	}
+
+	for _, t := range KernelTweaks {
+		if t.Experimental {
+			continue
+		}
+		if err = t.Apply(); err != nil {
 			return err
 		}
-		if len(availableSizes) != 1 {
-			// Get the last entry in the availableSizes list
-			size, err = strconv.Atoi(strings.Fields(availableSizes[len(availableSizes)-1])[0])
-			if err != nil {
-				return err
-			}
-			// Never create a swap file larger than 16GB automatically.
-			if size > 16 {
-				size = 16
-			}
-		}
-		err = ChangeSwapSizeCLI(size, true)
-		if err != nil {
-			return err
-		}
-	} else {
-		err = ChangeSwapSizeCLI(RecommendedSwapSize, true)
-		if err != nil {
-			return err
-		}
-	}
-	CryoUtils.InfoLog.Println("Swap file resized, changing swappiness...")
-	err = ChangeSwappiness(RecommendedSwappiness)
-	if err != nil {
-		return err
 	}
 
-	CryoUtils.InfoLog.Println("Swappiness changed, enabling HugePages...")
-	err = SetHugePages()
-	if err != nil {
-		return err
-	}
-
-	CryoUtils.InfoLog.Println("HugePages enabled, setting compaction proactiveness...")
-	err = SetCompactionProactiveness()
-	if err != nil {
-		return err
-	}
-
-	CryoUtils.InfoLog.Println("Compaction proactiveness changed, disabling hugePage defragmentation...")
-	err = SetDefrag()
-	if err != nil {
-		return err
-	}
-
-	CryoUtils.InfoLog.Println("HugePage defragmentation disabled, setting page lock unfairness...")
-	err = SetPageLockUnfairness()
-	if err != nil {
-		return err
-	}
-
-	CryoUtils.InfoLog.Println("Page lock unfairness changed, enabling Shared Memory...")
-	err = SetShMem()
-	if err != nil {
-		return err
-	}
-
-	CryoUtils.InfoLog.Println("All settings configured!")
+	CryoUtils.InfoLog.Println("All recommended settings configured! Experimental tweaks were left untouched.")
 	return nil
 }
 
+// UseStockSettings reverts everything to a stock SteamOS install. It keeps going if one step fails and
+// returns all errors at the end.
 func UseStockSettings() error {
-	CryoUtils.InfoLog.Println("Resizing swap file to 1GB...")
-	// Revert swap file size
-	err := ChangeSwapSizeCLI(DefaultSwapSize, true)
-	if err != nil {
-		return err
+	var errs []error
+
+	CryoUtils.InfoLog.Println("Resizing swap file to", DefaultSwapSize, "GB...")
+	if err := ChangeSwapSizeCLI(DefaultSwapSize, true); err != nil {
+		errs = append(errs, err)
 	}
 
-	CryoUtils.InfoLog.Println("Setting swappiness to 100...")
-	// Revert swappiness
-	err = ChangeSwappiness(DefaultSwappiness)
-	if err != nil {
-		return err
+	CryoUtils.InfoLog.Println("Setting swappiness to", DefaultSwappiness, "...")
+	if err := ChangeSwappiness(DefaultSwappiness); err != nil {
+		errs = append(errs, err)
 	}
 
-	CryoUtils.InfoLog.Println("Disabling HugePages...")
-	// Enable HugePages
-	err = RevertHugePages()
-	if err != nil {
-		return err
+	for _, t := range KernelTweaks {
+		if err := t.Revert(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	CryoUtils.InfoLog.Println("Reverting compaction proactiveness...")
-	err = RevertCompactionProactiveness()
-	if err != nil {
-		return err
+	if isScxEnabled() || isScxActive() {
+		CryoUtils.InfoLog.Println("Disabling experimental CPU scheduler...")
+		if err := DisableScxScheduler(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	CryoUtils.InfoLog.Println("Enabling hugePage defragmentation...")
-	err = RevertDefrag()
-	if err != nil {
-		return err
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
-
-	CryoUtils.InfoLog.Println("Reverting page lock unfairness...")
-	err = RevertPageLockUnfairness()
-	if err != nil {
-		return err
-	}
-
-	CryoUtils.InfoLog.Println("Disabling shared memory in hugepages...")
-	err = RevertShMem()
-	if err != nil {
-		CryoUtils.InfoLog.Println("All settings reverted to default!")
-	}
-
+	CryoUtils.InfoLog.Println("All settings reverted to default!")
 	return nil
 }

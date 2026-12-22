@@ -295,7 +295,9 @@ func cleanupDataWindow() {
 			"deleting them using this tool, as any selected will be lost.",
 			func(b bool) {
 				if !b {
+					// Cancelled: close the window and do NOT delete anything.
 					w.Close()
+					return
 				}
 
 				locations, err := getListOfDataAllDataLocations()
@@ -395,32 +397,7 @@ func swapSizeWindow() {
 
 // Note: Having a separate function for this is hacky, but necessary for progress bar functionality
 func changeSwapSizeGUI(size int) error {
-	// Disable swap temporarily
-	renewSudoAuth()
-	CryoUtils.InfoLog.Println("Disabling swap temporarily...")
-	err := disableSwap()
-	if err != nil {
-		return err
-	}
-	// Resize the file
-	renewSudoAuth()
-	err = resizeSwapFile(size)
-	if err != nil {
-		return err
-	}
-	// Set permissions on file
-	renewSudoAuth()
-	err = setSwapPermissions()
-	if err != nil {
-		return err
-	}
-	// Initialize new swap file
-	renewSudoAuth()
-	err = initNewSwapFile()
-	if err != nil {
-		return err
-	}
-	return nil
+	return ChangeSwapSizeCLI(size, true)
 }
 
 func swappinessWindow() {

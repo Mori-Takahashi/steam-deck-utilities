@@ -16,274 +16,157 @@
 
 package internal
 
-func getHugePagesStatus() bool {
-	status, err := getUnitStatus("hugepages")
+import "fmt"
+
+// KernelTweak describes a single kernel parameter that CryoUtilities can set and persist via tmpfiles.d.
+type KernelTweak struct {
+	// Key into UnitMatrix, also used as the tmpfiles.d file name.
+	Key string
+	// Name shown in the UI.
+	Name string
+	// Description shown in the UI.
+	Description string
+	// Recommended value set by "apply".
+	Recommended string
+	// Default value of a stock SteamOS install, set by "revert".
+	Default string
+	// Experimental tweaks have no proven benefit on current SteamOS and are never applied by "Recommended".
+	Experimental bool
+}
+
+// KernelTweaks All kernel tweaks, in the order they are shown in the UI.
+var KernelTweaks = []*KernelTweak{
+	{
+		Key:         "hugepages",
+		Name:        "Transparent Huge Pages",
+		Description: "THP 'always'. Already the SteamOS default (kernel config).",
+		Recommended: RecommendedHugePages,
+		Default:     DefaultHugePages,
+	},
+	{
+		Key:         "shmem_enabled",
+		Name:        "Shared Memory in THP",
+		Description: "shmem 'advise'. Already the SteamOS default.",
+		Recommended: RecommendedShMem,
+		Default:     DefaultShMem,
+	},
+	{
+		Key:          "compaction_proactiveness",
+		Name:         "Compaction Proactiveness",
+		Description:  "0 = no background memory compaction. Benefit unproven on SteamOS 3.6+.",
+		Recommended:  RecommendedCompactionProactiveness,
+		Default:      DefaultCompactionProactiveness,
+		Experimental: true,
+	},
+	{
+		Key:          "defrag",
+		Name:         "Huge Page Defragmentation",
+		Description:  "0 = khugepaged does not defragment. Benefit unproven on SteamOS 3.6+.",
+		Recommended:  RecommendedHugePageDefrag,
+		Default:      DefaultHugePageDefrag,
+		Experimental: true,
+	},
+	{
+		Key:          "page_lock_unfairness",
+		Name:         "Page Lock Unfairness",
+		Description:  "1 instead of 5. Benefit unproven on SteamOS 3.6+.",
+		Recommended:  RecommendedPageLockUnfairness,
+		Default:      DefaultPageLockUnfairness,
+		Experimental: true,
+	},
+	{
+		Key:          "page_cluster",
+		Name:         "zram Page Cluster",
+		Description:  "0 = read single pages from zram (Arch Wiki zram tuning). Only useful with zram.",
+		Recommended:  RecommendedPageCluster,
+		Default:      DefaultPageCluster,
+		Experimental: true,
+	},
+}
+
+// getKernelTweak returns the tweak with the given key.
+func getKernelTweak(key string) (*KernelTweak, error) {
+	for _, t := range KernelTweaks {
+		if t.Key == key {
+			return t, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown tweak %q", key)
+}
+
+// CurrentValue returns the value currently active in the kernel.
+func (t *KernelTweak) CurrentValue() (string, error) {
+	return getUnitStatus(t.Key)
+}
+
+// IsApplied reports whether the recommended value is active.
+func (t *KernelTweak) IsApplied() bool {
+	status, err := t.CurrentValue()
 	if err != nil {
-		CryoUtils.ErrorLog.Println("Unable to get current hugepages value")
+		CryoUtils.ErrorLog.Println("Unable to get current value of", t.Key)
 		return false
 	}
-	if status == RecommendedHugePages {
-		return true
-	}
-	return false
+	return status == t.Recommended
 }
 
-func getCompactionProactivenessStatus() bool {
-	status, err := getUnitStatus("compaction_proactiveness")
-	if err != nil {
-		CryoUtils.ErrorLog.Println("Unable to get current compaction_proactiveness")
-		return false
-	}
-	if status == RecommendedCompactionProactiveness {
-		return true
-	}
-	return false
+// IsStock reports whether the recommended value equals the SteamOS default, i.e. there is nothing to change.
+func (t *KernelTweak) IsStock() bool {
+	return t.Recommended == t.Default
 }
 
-func getPageLockUnfairnessStatus() bool {
-	status, err := getUnitStatus("page_lock_unfairness")
-	if err != nil {
-		CryoUtils.ErrorLog.Println("Unable to get current page_lock_unfairness")
-		return false
+// Apply sets the recommended value and persists it across reboots.
+func (t *KernelTweak) Apply() error {
+	CryoUtils.InfoLog.Println("Applying", t.Key, "=", t.Recommended)
+	if t.Key == "hugepages" {
+		// Remove a file accidentally included in a beta for testing
+		_ = removeFile(NHPTestingFile)
 	}
-	if status == RecommendedPageLockUnfairness {
-		return true
+	if err := setUnitValue(t.Key, t.Recommended); err != nil {
+		return err
 	}
-	return false
+	if t.IsStock() {
+		// Nothing to persist, SteamOS does this on its own.
+		return removeUnitFile(t.Key)
+	}
+	return writeUnitFile(t.Key, t.Recommended)
 }
 
-func getShMemStatus() bool {
-	status, err := getUnitStatus("shmem_enabled")
-	if err != nil {
-		CryoUtils.ErrorLog.Println("Unable to get current shmem_enabled")
-		return false
+// Revert restores the SteamOS default and removes the persisted setting.
+func (t *KernelTweak) Revert() error {
+	CryoUtils.InfoLog.Println("Reverting", t.Key, "to", t.Default)
+	if err := setUnitValue(t.Key, t.Default); err != nil {
+		return err
 	}
-	if status == RecommendedShMem {
-		return true
-	}
-	return false
+	return removeUnitFile(t.Key)
 }
 
-func getDefragStatus() bool {
-	status, err := getUnitStatus("defrag")
-	if err != nil {
-		CryoUtils.ErrorLog.Println("Unable to get current defrag")
-		return false
+// Toggle applies the tweak if it isn't active, otherwise reverts it.
+func (t *KernelTweak) Toggle() error {
+	if t.IsApplied() && !t.IsStock() {
+		return t.Revert()
 	}
-	if status == RecommendedHugePageDefrag {
-		return true
-	}
-	return false
+	return t.Apply()
 }
 
-// ToggleHugePages Simple one-function toggle for the button to use
-func ToggleHugePages() error {
-	if getHugePagesStatus() {
-		err := RevertHugePages()
-		if err != nil {
-			return err
-		}
-	} else {
-		err := SetHugePages()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
+// Thin wrappers kept for the CLI.
 
-// ToggleShMem Simple one-function toggle for the button to use
-func ToggleShMem() error {
-	if getShMemStatus() {
-		err := RevertShMem()
-		if err != nil {
-			return err
-		}
-	} else {
-		err := SetShMem()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
+func SetHugePages() error                  { return mustTweak("hugepages").Apply() }
+func RevertHugePages() error               { return mustTweak("hugepages").Revert() }
+func SetShMem() error                      { return mustTweak("shmem_enabled").Apply() }
+func RevertShMem() error                   { return mustTweak("shmem_enabled").Revert() }
+func SetCompactionProactiveness() error    { return mustTweak("compaction_proactiveness").Apply() }
+func RevertCompactionProactiveness() error { return mustTweak("compaction_proactiveness").Revert() }
+func SetDefrag() error                     { return mustTweak("defrag").Apply() }
+func RevertDefrag() error                  { return mustTweak("defrag").Revert() }
+func SetPageLockUnfairness() error         { return mustTweak("page_lock_unfairness").Apply() }
+func RevertPageLockUnfairness() error      { return mustTweak("page_lock_unfairness").Revert() }
+func SetPageCluster() error                { return mustTweak("page_cluster").Apply() }
+func RevertPageCluster() error             { return mustTweak("page_cluster").Revert() }
 
-// ToggleCompactionProactiveness Simple one-function toggle for the button to use
-func ToggleCompactionProactiveness() error {
-	if getCompactionProactivenessStatus() {
-		err := RevertCompactionProactiveness()
-		if err != nil {
-			return err
-		}
-	} else {
-		err := SetCompactionProactiveness()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ToggleDefrag Simple one-function toggle for the button to use
-func ToggleDefrag() error {
-	if getDefragStatus() {
-		err := RevertDefrag()
-		if err != nil {
-			return err
-		}
-	} else {
-		err := SetDefrag()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// TogglePageLockUnfairness Simple one-function toggle for the button to use
-func TogglePageLockUnfairness() error {
-	if getPageLockUnfairnessStatus() {
-		err := RevertPageLockUnfairness()
-		if err != nil {
-			return err
-		}
-	} else {
-		err := SetPageLockUnfairness()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func SetHugePages() error {
-	CryoUtils.InfoLog.Println("Enabling hugepages...")
-	// Remove a file accidentally included in a beta for testing
-	_ = removeFile(NHPTestingFile)
-	err := setUnitValue("hugepages", RecommendedHugePages)
+func mustTweak(key string) *KernelTweak {
+	t, err := getKernelTweak(key)
 	if err != nil {
-		return err
+		panic(err)
 	}
-	err = writeUnitFile("hugepages", RecommendedHugePages)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func RevertHugePages() error {
-	CryoUtils.InfoLog.Println("Disabling hugepages...")
-	err := setUnitValue("hugepages", DefaultHugePages)
-	if err != nil {
-		return err
-	}
-	err = removeUnitFile("hugepages")
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func SetCompactionProactiveness() error {
-	CryoUtils.InfoLog.Println("Setting compaction_proactiveness...")
-	err := setUnitValue("compaction_proactiveness", RecommendedCompactionProactiveness)
-	if err != nil {
-		return err
-	}
-	err = writeUnitFile("compaction_proactiveness", RecommendedCompactionProactiveness)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func RevertCompactionProactiveness() error {
-	CryoUtils.InfoLog.Println("Disabling compaction_proactiveness...")
-	err := setUnitValue("compaction_proactiveness", DefaultCompactionProactiveness)
-	if err != nil {
-		return err
-	}
-	err = removeUnitFile("compaction_proactiveness")
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func SetPageLockUnfairness() error {
-	CryoUtils.InfoLog.Println("Enabling page_lock_unfairness...")
-	err := setUnitValue("page_lock_unfairness", RecommendedPageLockUnfairness)
-	if err != nil {
-		return err
-	}
-	err = writeUnitFile("page_lock_unfairness", RecommendedPageLockUnfairness)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func RevertPageLockUnfairness() error {
-	CryoUtils.InfoLog.Println("Disabling page_lock_unfairness...")
-	err := setUnitValue("page_lock_unfairness", DefaultPageLockUnfairness)
-	if err != nil {
-		return err
-	}
-	err = removeUnitFile("page_lock_unfairness")
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func SetShMem() error {
-	CryoUtils.InfoLog.Println("Enabling shmem_enabled...")
-	err := setUnitValue("shmem_enabled", RecommendedShMem)
-	if err != nil {
-		return err
-	}
-	err = writeUnitFile("shmem_enabled", RecommendedShMem)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func RevertShMem() error {
-	CryoUtils.InfoLog.Println("Disabling shmem_enabled...")
-	err := setUnitValue("shmem_enabled", DefaultShMem)
-	if err != nil {
-		return err
-	}
-	err = removeUnitFile("shmem_enabled")
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func SetDefrag() error {
-	CryoUtils.InfoLog.Println("Enabling shmem_enabled...")
-	err := setUnitValue("defrag", RecommendedHugePageDefrag)
-	if err != nil {
-		return err
-	}
-	err = writeUnitFile("defrag", RecommendedHugePageDefrag)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func RevertDefrag() error {
-	CryoUtils.InfoLog.Println("Disabling shmem_enabled...")
-	err := setUnitValue("defrag", DefaultHugePageDefrag)
-	if err != nil {
-		return err
-	}
-	err = removeUnitFile("defrag")
-	if err != nil {
-		return err
-	}
-	return nil
+	return t
 }

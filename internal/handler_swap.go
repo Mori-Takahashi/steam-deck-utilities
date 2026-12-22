@@ -19,35 +19,112 @@ package internal
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 )
 
-// Get swap file location from the system (/proc/swaps)
-// Sample output:
-// Filename				Type		Size	Used	Priority
-// /home/swapfile			file		8388604	0	-2
-func getSwapFileLocation() (string, error) {
-	file, err := os.Open("/proc/swaps")
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
+// SwapEntry is one line of /proc/swaps.
+type SwapEntry struct {
+	Name     string
+	Type     string
+	SizeKB   int64
+	UsedKB   int64
+	Priority int
+}
 
-	scanner := bufio.NewScanner(file)
-	// skip the first line (header)
-	scanner.Scan()
+// IsZram reports whether the entry is a zram device (compressed swap in RAM).
+func (s SwapEntry) IsZram() bool {
+	return strings.HasPrefix(s.Name, "/dev/zram")
+}
 
+// parseSwaps parses the contents of /proc/swaps.
+// Sample:
+// Filename				Type		Size		Used		Priority
+// /dev/zram0                              partition	6028284		0		100
+// /home/swapfile                          file		16777212	0		-1
+func parseSwaps(r io.Reader) []SwapEntry {
+	var entries []SwapEntry
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 3 && fields[0] != "Filename" {
-			location := fields[0]
-			// If swapfile is a partition then return no swapfile found
-			if strings.HasPrefix(location, "/dev/") {
-				return "", fmt.Errorf("no swapfile found")
-			}
+		if len(fields) < 5 || fields[0] == "Filename" {
+			continue
+		}
+		size, _ := strconv.ParseInt(fields[2], 10, 64)
+		used, _ := strconv.ParseInt(fields[3], 10, 64)
+		prio, _ := strconv.Atoi(fields[4])
+		entries = append(entries, SwapEntry{
+			Name:     fields[0],
+			Type:     fields[1],
+			SizeKB:   size,
+			UsedKB:   used,
+			Priority: prio,
+		})
+	}
+	return entries
+}
+
+// readSwaps returns all active swap devices and files.
+func readSwaps() ([]SwapEntry, error) {
+	file, err := os.Open("/proc/swaps")
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return parseSwaps(file), nil
+}
+
+// getZramDevices returns all active zram swap devices.
+func getZramDevices() []SwapEntry {
+	entries, err := readSwaps()
+	if err != nil {
+		return nil
+	}
+	var zram []SwapEntry
+	for _, e := range entries {
+		if e.IsZram() {
+			zram = append(zram, e)
+		}
+	}
+	return zram
+}
+
+// isZramActive reports whether zram swap is in use (SteamOS 3.6+ default).
+func isZramActive() bool {
+	return len(getZramDevices()) > 0
+}
+
+// getRecommendedSwappiness returns the recommended swappiness for the current swap setup.
+func getRecommendedSwappiness() string {
+	return getRecommendedSwappinessFor(isZramActive())
+}
+
+// getRecommendedSwappinessFor returns the recommended swappiness with or without zram.
+func getRecommendedSwappinessFor(zram bool) string {
+	if zram {
+		return RecommendedSwappinessZram
+	}
+	return RecommendedSwappiness
+}
+
+// findSwapFile returns the first swap *file* from a list of swap entries. Partitions and zram devices are skipped.
+func findSwapFile(entries []SwapEntry) (string, bool) {
+	for _, e := range entries {
+		if e.Type == "file" && !strings.HasPrefix(e.Name, "/dev/") {
+			return e.Name, true
+		}
+	}
+	return "", false
+}
+
+// Get swap file location from the system (/proc/swaps), skipping zram and partitions.
+func getSwapFileLocation() (string, error) {
+	entries, err := readSwaps()
+	if err == nil {
+		if location, ok := findSwapFile(entries); ok {
 			return location, nil
 		}
 	}
@@ -59,16 +136,31 @@ func getSwapFileLocation() (string, error) {
 	return "", fmt.Errorf("no swapfile found")
 }
 
-// Get the current swap and swappiness values
+// isSwapFileActive reports whether the given swap file is currently enabled.
+func isSwapFileActive(location string) bool {
+	entries, err := readSwaps()
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Name == location {
+			return true
+		}
+	}
+	return false
+}
+
+// Get the current swappiness value
 func getSwappinessValue() (int, error) {
-	cmd, err := exec.Command("sysctl", "vm.swappiness").Output()
+	content, err := os.ReadFile("/proc/sys/vm/swappiness")
 	if err != nil {
 		return 100, fmt.Errorf("error getting current swappiness")
 	}
-	output := strings.Fields(string(cmd))
-	CryoUtils.InfoLog.Println("Found a swappiness of", output[2])
-	swappiness, _ := strconv.Atoi(output[2])
-
+	swappiness, err := strconv.Atoi(strings.TrimSpace(string(content)))
+	if err != nil {
+		return 100, fmt.Errorf("error parsing current swappiness")
+	}
+	CryoUtils.InfoLog.Println("Found a swappiness of", swappiness)
 	return swappiness, nil
 }
 
@@ -119,18 +211,33 @@ func getAvailableSwapSizes() ([]string, error) {
 	return validSizes, nil
 }
 
-// Disable swapping completely
+// Disable only the swap file. zram must stay active: the previous implementation used "swapoff -a", which also
+// disabled zram on SteamOS 3.6+ until the next reboot.
 func disableSwap() error {
-	CryoUtils.InfoLog.Println("Disabling swap temporarily...")
-	_, err := exec.Command("sudo", "swapoff", "-a").Output()
+	location, err := getSwapFileLocation()
 	if err != nil {
-		return fmt.Errorf("error disabling swap")
+		// No swap file yet, nothing to disable.
+		CryoUtils.SwapFileLocation = DefaultSwapFileLocation
+		return nil
 	}
-	return err
+	CryoUtils.SwapFileLocation = location
+	if !isSwapFileActive(location) {
+		CryoUtils.InfoLog.Println("Swap file", location, "is not active, nothing to disable.")
+		return nil
+	}
+	CryoUtils.InfoLog.Println("Disabling swap file", location, "temporarily...")
+	out, err := exec.Command("sudo", "swapoff", location).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("error disabling swap file %s: %s", location, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // Resize the swap file to the provided size, in GB.
 func resizeSwapFile(size int) error {
+	if CryoUtils.SwapFileLocation == "" {
+		CryoUtils.SwapFileLocation = DefaultSwapFileLocation
+	}
 	locationArg := fmt.Sprintf("of=%s", CryoUtils.SwapFileLocation)
 	countArg := fmt.Sprintf("count=%d", size)
 
@@ -179,18 +286,7 @@ func ChangeSwappiness(value string) error {
 
 	if value == DefaultSwappiness {
 		CryoUtils.InfoLog.Println("Removing swappiness unit to revert to default behavior...")
-		err = removeUnitFile("swappiness")
-		if err != nil {
-			return err
-		}
-	} else {
-		err = writeUnitFile("swappiness", value)
-		if err != nil {
-			return err
-		}
-		return nil
+		return removeUnitFile("swappiness")
 	}
-
-	// Return no error if everything went as planned
-	return nil
+	return writeUnitFile("swappiness", value)
 }

@@ -17,15 +17,14 @@
 package internal
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -35,53 +34,61 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// TweakWidgets The UI elements belonging to a single kernel tweak.
+type TweakWidgets struct {
+	Status *canvas.Text
+	Button *widget.Button
+}
+
 type Config struct {
-	App                           fyne.App
-	InfoLog                       *log.Logger
-	ErrorLog                      *log.Logger
-	SwapText                      *canvas.Text
-	SwappinessText                *canvas.Text
-	HugePagesText                 *canvas.Text
-	ShMemText                     *canvas.Text
-	CompactionProactivenessText   *canvas.Text
-	DefragText                    *canvas.Text
-	PageLockUnfairnessText        *canvas.Text
-	VRAMText                      *canvas.Text
-	SteamAPIResponse              map[int]string
-	MainWindow                    fyne.Window
-	SwapResizeProgressBar         *widget.ProgressBar
-	MoveDataProgressBar           *widget.ProgressBar
-	HomeContainer                 *fyne.Container
-	GameDataContainer             *fyne.Container
-	MemoryContainer               *fyne.Container
-	SwapBar                       *fyne.Container
-	MemoryBar                     *fyne.Container
-	HugePagesButton               *widget.Button
-	ShMemButton                   *widget.Button
-	CompactionProactivenessButton *widget.Button
-	DefragButton                  *widget.Button
-	PageLockUnfairnessButton      *widget.Button
-	VRAMButton                    *widget.Button
-	UserPassword                  string
-	SwapFileLocation              string
+	App                   fyne.App
+	InfoLog               *log.Logger
+	ErrorLog              *log.Logger
+	SwapText              *canvas.Text
+	SwappinessText        *canvas.Text
+	ZramText              *canvas.Text
+	VRAMText              *canvas.Text
+	SchedulerText         *canvas.Text
+	SchedulerButton       *widget.Button
+	TweakUI               map[string]*TweakWidgets
+	GameNames             map[int]string
+	MainWindow            fyne.Window
+	SwapResizeProgressBar *widget.ProgressBar
+	MoveDataProgressBar   *widget.ProgressBar
+	HomeContainer         *fyne.Container
+	GameDataContainer     *fyne.Container
+	StatusContainer       *fyne.Container
+	StatusValues          map[string]*canvas.Text
+	StatusLayoutKey       string
+	StatusVisible         bool
+	StatusMutex           sync.Mutex
+	SteamDataSizes        *SteamDataSizes
+	BetaBanner            *fyne.Container
+	SwapBar               *fyne.Container
+	UserPassword          string
+	SwapFileLocation      string
 }
 
 var CryoUtils Config
 
-var stat unix.Statfs_t
-
+// getFreeSpace returns the space available to unprivileged users, in bytes.
 func getFreeSpace(path string) (int64, error) {
+	var stat unix.Statfs_t
 	err := unix.Statfs(path, &stat)
 	if err != nil {
 		CryoUtils.ErrorLog.Println(err)
 		return 0, fmt.Errorf("error getting free space")
 	}
-	return int64(stat.Bfree * uint64(stat.Bsize)), nil
+	return int64(stat.Bavail * uint64(stat.Bsize)), nil
 }
 
 func getDirectorySize(path string) int64 {
 	var size int64
-	_ = filepath.Walk(path, func(_ string, info os.FileInfo, _ error) error {
+	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			// Skip unreadable entries instead of crashing.
+			return nil
+		}
 		if !info.IsDir() {
 			size += info.Size()
 		}
@@ -142,14 +149,13 @@ func doesFileExist(path string) bool {
 	}
 }
 
+// isSubPath reports whether sub is the same as, or located inside, parent.
 func isSubPath(parent string, sub string) bool {
-	subFolds := filepath.SplitList(sub)
-	for i, fold := range filepath.SplitList(parent) {
-		if subFolds[i] != fold {
-			return false
-		}
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(sub))
+	if err != nil {
+		return false
 	}
-	return true
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, "../"))
 }
 
 // Write a file with a given string
@@ -241,26 +247,31 @@ func removeElementFromStringSlice(str string, slice []string) []string {
 	return newSlice
 }
 
-func getUnitStatus(param string) (string, error) {
-	var output string
-	cmd, err := exec.Command("sudo", "cat", UnitMatrix[param]).Output()
-	if err != nil {
-		CryoUtils.ErrorLog.Println(err)
-		return "nil", err
-	}
-	// This is just to get the actual value in units which present as a list.
-	if strings.Contains(string(cmd), "[") {
-		slice := strings.Fields(string(cmd))
-		for x := range slice {
-			if strings.Contains(slice[x], "[") {
-				output = strings.ReplaceAll(slice[x], "[", "")
-				output = strings.ReplaceAll(output, "]", "")
+// parseUnitValue extracts the active value from a sysfs/procfs file. Files such as
+// "always [madvise] never" mark the active value with brackets.
+func parseUnitValue(content string) string {
+	if strings.Contains(content, "[") {
+		for _, field := range strings.Fields(content) {
+			if strings.HasPrefix(field, "[") {
+				return strings.Trim(field, "[]")
 			}
 		}
-	} else {
-		output = strings.TrimSpace(string(cmd))
 	}
-	return output, nil
+	return strings.TrimSpace(content)
+}
+
+func getUnitStatus(param string) (string, error) {
+	path, ok := UnitMatrix[param]
+	if !ok {
+		return "", fmt.Errorf("unknown parameter %q", param)
+	}
+	// All of these files are world-readable, no sudo needed.
+	content, err := os.ReadFile(path)
+	if err != nil {
+		CryoUtils.ErrorLog.Println(err)
+		return "", err
+	}
+	return parseUnitValue(string(content)), nil
 }
 
 func writeUnitFile(param string, value string) error {
@@ -288,24 +299,19 @@ func removeUnitFile(param string) error {
 }
 
 func setUnitValue(param string, value string) error {
+	path, ok := UnitMatrix[param]
+	if !ok {
+		return fmt.Errorf("unknown parameter %q", param)
+	}
 	CryoUtils.InfoLog.Println("Writing", value, "for param", param, "to memory.")
-	// This mess is the only way I could find to push directly to unit files, without requiring
-	// a sudo password on installation to change capabilities.
-	echoCmd := exec.Command("echo", value)
-	teeCmd := exec.Command("sudo", "tee", UnitMatrix[param])
-	reader, writer := io.Pipe()
-	var buf bytes.Buffer
-	echoCmd.Stdout = writer
-	teeCmd.Stdin = reader
-	teeCmd.Stdout = &buf
-	echoCmd.Start()
-	teeCmd.Start()
-	echoCmd.Wait()
-	writer.Close()
-	teeCmd.Wait()
-	reader.Close()
-	io.Copy(os.Stdout, &buf)
-
+	// Pipe the value into "sudo tee" so no capabilities are needed on the binary.
+	cmd := exec.Command("sudo", "tee", path)
+	cmd.Stdin = strings.NewReader(value + "\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		CryoUtils.ErrorLog.Println("Writing", param, "failed:", strings.TrimSpace(string(out)))
+		return fmt.Errorf("error writing %s to %s", value, path)
+	}
 	return nil
 }
 

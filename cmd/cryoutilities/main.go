@@ -20,6 +20,7 @@ import (
 	"context"
 	"cryoutilities/internal"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strconv"
@@ -27,6 +28,14 @@ import (
 
 	"github.com/cristalhq/acmd"
 )
+
+// firstArg returns the first argument or a helpful error instead of panicking.
+func firstArg(args []string) (string, error) {
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return "", errors.New("missing argument, see 'help'")
+	}
+	return args[0], nil
+}
 
 func main() {
 	// Delete old log file
@@ -61,7 +70,11 @@ func main() {
 			Description: "Change swap file size in increments of 1GB.",
 			ExecFunc: func(_ context.Context, args []string) error {
 				internal.CryoUtils.InfoLog.Println("Starting swap file resize...")
-				size, err := strconv.Atoi(args[0])
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				size, err := strconv.Atoi(arg)
 				if err != nil {
 					return err
 				}
@@ -78,9 +91,12 @@ func main() {
 			Description: "Change swappiness to the specified value 0-200.",
 			ExecFunc: func(_ context.Context, args []string) error {
 				internal.CryoUtils.InfoLog.Println("Starting swappiness change...")
-				swappiness := args[0]
-				swappinessInt, err := strconv.Atoi(swappiness)
-				if err != nil || swappinessInt < 0 || swappinessInt > 200 {
+				swappiness, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				swappinessInt, convErr := strconv.Atoi(swappiness)
+				if convErr != nil || swappinessInt < 0 || swappinessInt > 200 {
 					return errors.New("invalid swappiness value")
 				}
 				err = internal.ChangeSwappiness(swappiness)
@@ -93,9 +109,13 @@ func main() {
 		},
 		{
 			Name:        "hugepages",
-			Description: "Enable or disable hugepages. Accepts 'true', 'false', 'enable' or 'disable'.\n\tRecommended: Enabled",
+			Description: "Enable hugepages or restore the SteamOS default. Accepts 'true', 'false', 'enable' or 'disable'.\n\tRecommended: Enabled (already the SteamOS default)",
 			ExecFunc: func(_ context.Context, args []string) error {
-				arg := strings.ToLower(args[0])
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				arg = strings.ToLower(arg)
 				if arg == "true" || arg == "enable" {
 					internal.CryoUtils.InfoLog.Println("Enabling HugePages...")
 					err := internal.SetHugePages()
@@ -116,9 +136,13 @@ func main() {
 		},
 		{
 			Name:        "compaction_proactiveness",
-			Description: "Set or revert compaction proactiveness. Accepts 'recommended' or 'stock'.",
+			Description: "EXPERIMENTAL: Set or revert compaction proactiveness. Accepts 'recommended' or 'stock'.",
 			ExecFunc: func(_ context.Context, args []string) error {
-				arg := strings.ToLower(args[0])
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				arg = strings.ToLower(arg)
 				if arg == "recommended" {
 					internal.CryoUtils.InfoLog.Println("Setting Compaction Proactiveness...")
 					err := internal.SetCompactionProactiveness()
@@ -139,17 +163,21 @@ func main() {
 		},
 		{
 			Name:        "defrag",
-			Description: "Enable or disable hugepage defrag. Accepts 'true', 'false', 'enable' or 'disable'.\n\tRecommended: Disabled",
+			Description: "EXPERIMENTAL: Enable or disable hugepage defrag. Accepts 'true', 'false', 'enable' or 'disable'.",
 			ExecFunc: func(_ context.Context, args []string) error {
-				arg := strings.ToLower(args[0])
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				arg = strings.ToLower(arg)
 				if arg == "true" || arg == "enable" {
-					internal.CryoUtils.InfoLog.Println("Enabling HugePAge Defrag...")
+					internal.CryoUtils.InfoLog.Println("Enabling HugePage Defrag...")
 					err := internal.RevertDefrag()
 					if err != nil {
 						return err
 					}
 				} else if arg == "false" || arg == "disable" {
-					internal.CryoUtils.InfoLog.Println("Revert Compaction Proactiveness...")
+					internal.CryoUtils.InfoLog.Println("Disabling HugePage Defrag...")
 					err := internal.SetDefrag()
 					if err != nil {
 						return err
@@ -162,9 +190,13 @@ func main() {
 		},
 		{
 			Name:        "page_lock_unfairness",
-			Description: "Set or revert page lock unfairness. Accepts 'recommended' or 'stock'.",
+			Description: "EXPERIMENTAL: Set or revert page lock unfairness. Accepts 'recommended' or 'stock'.",
 			ExecFunc: func(_ context.Context, args []string) error {
-				arg := strings.ToLower(args[0])
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				arg = strings.ToLower(arg)
 				if arg == "recommended" {
 					internal.CryoUtils.InfoLog.Println("Setting Page Lock Unfairness...")
 					err := internal.SetPageLockUnfairness()
@@ -185,9 +217,13 @@ func main() {
 		},
 		{
 			Name:        "shmem",
-			Description: "Enable or disable shared memory. Accepts 'true', 'false', 'enable' or 'disable'.\n\tRecommended: Enabled",
+			Description: "Enable shared memory in THP or restore the SteamOS default. Accepts 'true', 'false', 'enable' or 'disable'.\n\tRecommended: Enabled (already the SteamOS default)",
 			ExecFunc: func(_ context.Context, args []string) error {
-				arg := strings.ToLower(args[0])
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				arg = strings.ToLower(arg)
 				if arg == "true" || arg == "enable" {
 					internal.CryoUtils.InfoLog.Println("Setting Shared Memory...")
 					err := internal.SetShMem()
@@ -207,8 +243,59 @@ func main() {
 			},
 		},
 		{
+			Name:        "page_cluster",
+			Description: "EXPERIMENTAL: zram page-cluster. Accepts 'recommended' (0) or 'stock' (3).",
+			ExecFunc: func(_ context.Context, args []string) error {
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				switch strings.ToLower(arg) {
+				case "recommended":
+					return internal.SetPageCluster()
+				case "stock":
+					return internal.RevertPageCluster()
+				}
+				return errors.New("invalid argument provided")
+			},
+		},
+		{
+			Name:        "scheduler",
+			Description: "EXPERIMENTAL: sched_ext CPU scheduler (scx_lavd). Accepts 'enable' or 'disable'.",
+			ExecFunc: func(_ context.Context, args []string) error {
+				arg, err := firstArg(args)
+				if err != nil {
+					return err
+				}
+				switch strings.ToLower(arg) {
+				case "enable", "true":
+					return internal.EnableScxScheduler()
+				case "disable", "false":
+					return internal.DisableScxScheduler()
+				}
+				return errors.New("invalid argument provided")
+			},
+		},
+		{
+			Name:        "status",
+			Description: "Print the current system status (read-only, no sudo needed).",
+			ExecFunc: func(context.Context, []string) error {
+				fmt.Print(internal.StatusReport())
+				return nil
+			},
+		},
+		{
+			Name:        "report",
+			Description: "Print a diagnostic report for bug reports (status + kernel tweaks, no sudo needed).",
+			ExecFunc: func(context.Context, []string) error {
+				sizes := internal.GetSteamDataSizes()
+				fmt.Print(internal.DiagnosticReport(&sizes))
+				return nil
+			},
+		},
+		{
 			Name:        "recommended",
-			Description: "Set all values to Cryo's recommendations.",
+			Description: "Apply all non-experimental recommendations (zram-aware swappiness).",
 			ExecFunc: func(context.Context, []string) error {
 				err := internal.UseRecommendedSettings()
 				if err != nil {
@@ -219,7 +306,7 @@ func main() {
 		},
 		{
 			Name:        "stock",
-			Description: "Set all values to Valve defaults.",
+			Description: "Revert everything, including experimental tweaks, to SteamOS defaults.",
 			ExecFunc: func(context.Context, []string) error {
 				err := internal.UseStockSettings()
 				if err != nil {
@@ -246,6 +333,7 @@ func main() {
 	// Run the command parser
 	if err := r.Run(); err != nil {
 		internal.CryoUtils.ErrorLog.Println(err)
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }

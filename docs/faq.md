@@ -38,12 +38,17 @@ an external hard drive would benefit from these changes (If the trigger conditio
 ### Are there any situations where the swap fix isn't a good option?
 No, as long as swappiness is also tuned properly.
 
+### SteamOS uses zram now. Do I still need any of this?
+Less than before. SteamOS 3.6+ uses zram and already sets THP and shmem to the values CryoUtilities used to
+recommend. The swap file is now only an overflow behind zram. Keep swappiness at 60 with zram; a value of 1 would
+leave zram mostly unused. The *Status* tab shows what is active on your Deck.
+
 ### Does the swap fix hurt emulators?
 No, even Yuzu and Cemu have benefited from these fixes, and I hope to test more emulators soon.
 
 ### Will the swap fix hurt my SSD?
-No, using a lower swappiness will completely offset the additional writes from a larger swap file, and actually keep 
-the SSD healthier for longer.
+No. With zram (SteamOS 3.6+) the swap file is only used once zram is full. Without zram, a lower swappiness offsets
+the additional writes from a larger swap file.
 
 ### How much SSD wear does the stock configuration cause?
 In general, a swappiness of 100 will try to put data into swap prior to RAM. Because of that, a large percentage of all 
@@ -67,5 +72,9 @@ In general, you'll likely see much smoother gameplay. FPS averages may also be b
 major bottleneck.
 
 ### Is there any risk to applying these settings?
-Not as far as I'm aware, since all of these are built into the Linux kernel and I'm just changing pre-existing values
-rather than adding or changing functionality.
+They only change existing kernel values and can be reverted with "Stock". Settings labeled **EXPERIMENTAL** have no
+current measurements on SteamOS and may make performance worse in some games; apply them one at a time.
+
+### What does EXPERIMENTAL mean?
+There is no current evidence that the setting helps on SteamOS 3.6+. It is never applied by "Recommended". Try it,
+compare in the same game scene, and revert if it doesn't help.

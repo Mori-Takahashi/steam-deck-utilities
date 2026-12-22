@@ -18,12 +18,19 @@ package internal
 
 import (
 	"fmt"
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/widget"
+	"image/color"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 )
 
 type GameStatus struct {
@@ -86,16 +93,6 @@ func createGameDataList() (*widget.CheckGroup, error) {
 }
 
 func getLocalGameList() (map[int]GameStatus, error) {
-	// Use the cached API Response if already present
-	if CryoUtils.SteamAPIResponse == nil {
-		// Make a map of all games stored in the steam API
-		steamResponse, err := querySteamAPI()
-		if err != nil {
-			CryoUtils.ErrorLog.Println(err)
-		}
-		CryoUtils.SteamAPIResponse = generateGameMap(steamResponse)
-	}
-
 	// Get a list of games that Steam classifies as installed
 	libraries, err := findDataFolders()
 	if err != nil {
@@ -114,28 +111,30 @@ func getLocalGameList() (map[int]GameStatus, error) {
 			shader = filepath.Join(libraries[i].Path, ExternalShaderRoot)
 		}
 
-		// Crawl the compat path and append the folders
-		// Append if no error, to prevent crashing for users that haven't synced data first.
-		dir, _ := getDirectoryList(compat, true)
-		if err == nil {
+		// Crawl the compat and shader paths and append the folders.
+		// Missing folders are fine, e.g. for users that haven't synced data yet.
+		if dir, err := getDirectoryList(compat, true); err == nil {
 			storage = append(storage, dir...)
 		}
-
-		// Crawl the shader path and append the folders
-		// Append if no error, to prevent crashing for users that haven't synced data first.
-		dir, _ = getDirectoryList(shader, true)
-		if err == nil {
+		if dir, err := getDirectoryList(shader, true); err == nil {
 			storage = append(storage, dir...)
 		}
 	}
 
+	// Collect all IDs and resolve their names (local manifests first, then the store).
+	var ids []int
+	for i := range storage {
+		if intGame, err := strconv.Atoi(storage[i]); err == nil {
+			ids = append(ids, intGame)
+		}
+	}
+	lookupGameNames(ids)
+
 	// Store all games present on the filesystem, in all compat and shader directories
 	localGames := make(map[int]GameStatus)
-
-	for i := range storage {
-		intGame, _ := strconv.Atoi(storage[i])
-		localGames[intGame] = GameStatus{
-			GameName:    CryoUtils.SteamAPIResponse[intGame],
+	for _, id := range ids {
+		localGames[id] = GameStatus{
+			GameName:    CryoUtils.GameNames[id],
 			IsInstalled: false,
 		}
 	}
@@ -154,22 +153,27 @@ func getLocalGameList() (map[int]GameStatus, error) {
 	return localGames, nil
 }
 
+// gameLabel returns "ID - Name" for a game folder name.
+func gameLabel(folder string) string {
+	gameInt, _ := strconv.Atoi(folder)
+	name := CryoUtils.GameNames[gameInt]
+	if name == "" {
+		name = "???"
+	}
+	return folder + " - " + name
+}
+
 // Get data to move values as canvas elements.
 func getDataToMoveUI(data DataToMove) (*widget.List, *widget.List, error) {
-	var leftList, rightList *widget.List
-
-	// Use the cached API Response if already present
-	if CryoUtils.SteamAPIResponse == nil {
-		// Make a map of all games stored in the steam API
-		steamResponse, err := querySteamAPI()
-		if err != nil {
-			CryoUtils.ErrorLog.Println(err)
+	var ids []int
+	for _, folder := range append(append([]string{}, data.left...), data.right...) {
+		if id, err := strconv.Atoi(folder); err == nil {
+			ids = append(ids, id)
 		}
-		CryoUtils.SteamAPIResponse = generateGameMap(steamResponse)
 	}
+	lookupGameNames(ids)
 
-	// Get lists of data to move
-	leftList = widget.NewList(
+	leftList := widget.NewList(
 		func() int {
 			return len(data.right)
 		},
@@ -177,13 +181,10 @@ func getDataToMoveUI(data DataToMove) (*widget.List, *widget.List, error) {
 			return widget.NewLabel("Left Side")
 		},
 		func(i widget.ListItemID, o fyne.CanvasObject) {
-			gameInt, _ := strconv.Atoi(data.right[i])
-			gameName := CryoUtils.SteamAPIResponse[gameInt]
-
-			o.(*widget.Label).SetText(data.right[i] + " - " + gameName)
+			o.(*widget.Label).SetText(gameLabel(data.right[i]))
 		})
 
-	rightList = widget.NewList(
+	rightList := widget.NewList(
 		func() int {
 			return len(data.left)
 		},
@@ -191,10 +192,7 @@ func getDataToMoveUI(data DataToMove) (*widget.List, *widget.List, error) {
 			return widget.NewLabel("Right Side")
 		},
 		func(i widget.ListItemID, o fyne.CanvasObject) {
-			gameInt, _ := strconv.Atoi(data.left[i])
-			gameName := CryoUtils.SteamAPIResponse[gameInt]
-
-			o.(*widget.Label).SetText(data.left[i] + " - " + gameName)
+			o.(*widget.Label).SetText(gameLabel(data.left[i]))
 		})
 
 	return leftList, rightList, nil
@@ -205,21 +203,33 @@ func (app *Config) refreshSwapContent() {
 	swap, err := getSwapFileSize()
 	if err != nil {
 		CryoUtils.ErrorLog.Println(err)
-		swapStr := "Current Swap Size: Unknown"
-		app.SwapText.Text = swapStr
+		app.SwapText.Text = "Swap File: Unknown"
 		app.SwapText.Color = Gray
 	} else {
-		humanSwapSize := swap / int64(GigabyteMultiplier)
-		swapStr := fmt.Sprintf("Current Swap Size: %dGB", humanSwapSize)
-		app.SwapText.Text = swapStr
+		app.SwapText.Text = fmt.Sprintf("Swap File: %dGB", swap/int64(GigabyteMultiplier))
 		if swap >= RecommendedSwapSizeBytes {
 			app.SwapText.Color = Green
 		} else {
 			app.SwapText.Color = Red
 		}
 	}
-
 	app.SwapText.Refresh()
+
+	if app.ZramText != nil {
+		zram := getZramDevices()
+		if len(zram) > 0 {
+			var total int64
+			for _, z := range zram {
+				total += z.SizeKB * 1024
+			}
+			app.ZramText.Text = fmt.Sprintf("zram: %.1fGB (%s)", float64(total)/float64(GigabyteMultiplier), getZramAlgorithm())
+			app.ZramText.Color = Green
+		} else {
+			app.ZramText.Text = "zram: not active"
+			app.ZramText.Color = Gray
+		}
+		app.ZramText.Refresh()
+	}
 }
 
 func (app *Config) refreshSwappinessContent() {
@@ -227,15 +237,17 @@ func (app *Config) refreshSwappinessContent() {
 	swappiness, err := getSwappinessValue()
 	if err != nil {
 		CryoUtils.ErrorLog.Println(err)
-		swappinessStr := "Current Swappiness: Unknown"
-		app.SwappinessText.Text = swappinessStr
+		app.SwappinessText.Text = "Swappiness: Unknown"
 		app.SwappinessText.Color = Gray
 	} else {
-		swappinessStr := fmt.Sprintf("Current Swappiness: %d", swappiness)
-		app.SwappinessText.Text = swappinessStr
-		if strconv.Itoa(swappiness) == RecommendedSwappiness {
+		value := strconv.Itoa(swappiness)
+		app.SwappinessText.Text = fmt.Sprintf("Swappiness: %d", swappiness)
+		switch {
+		case value == getRecommendedSwappiness():
 			app.SwappinessText.Color = Green
-		} else {
+		case isZramActive() && value == ExperimentalSwappinessZram:
+			app.SwappinessText.Color = Orange
+		default:
 			app.SwappinessText.Color = Red
 		}
 	}
@@ -243,70 +255,153 @@ func (app *Config) refreshSwappinessContent() {
 	app.SwappinessText.Refresh()
 }
 
-func (app *Config) refreshHugePagesContent() {
-	app.InfoLog.Println("Refreshing HugePages data...")
-	if getHugePagesStatus() {
-		app.HugePagesButton.Text = "Disable HugePages"
-		app.HugePagesText.Color = Green
-	} else {
-		app.HugePagesButton.Text = "Enable HugePages"
-		app.HugePagesText.Color = Red
+// refreshTweakContent updates the status text and button of a single kernel tweak.
+func (app *Config) refreshTweakContent(t *KernelTweak) {
+	w, ok := app.TweakUI[t.Key]
+	if !ok {
+		return
 	}
-	app.HugePagesButton.Refresh()
-	app.HugePagesText.Refresh()
+	current, err := t.CurrentValue()
+	switch {
+	case err != nil:
+		w.Status.Text, w.Status.Color = "Current: unknown", Gray
+	case t.IsStock() && current == t.Default:
+		w.Status.Text, w.Status.Color = fmt.Sprintf("Current: %s (SteamOS default, nothing to do)", current), Green
+	case t.IsStock():
+		w.Status.Text, w.Status.Color = fmt.Sprintf("Current: %s (SteamOS default is %s)", current, t.Default), Red
+	case current == t.Recommended && t.Experimental:
+		w.Status.Text, w.Status.Color = fmt.Sprintf("Current: %s (experimental value active)", current), Orange
+	case current == t.Recommended:
+		w.Status.Text, w.Status.Color = fmt.Sprintf("Current: %s (recommended)", current), Green
+	case current == t.Default:
+		w.Status.Text, w.Status.Color = fmt.Sprintf("Current: %s (SteamOS default)", current), Gray
+	default:
+		w.Status.Text, w.Status.Color = fmt.Sprintf("Current: %s (custom)", current), Gray
+	}
+	w.Status.Refresh()
+
+	switch {
+	case t.IsStock() && current == t.Default:
+		w.Button.SetText("Restore SteamOS default")
+		w.Button.Disable()
+	case t.IsStock():
+		w.Button.SetText("Restore SteamOS default")
+		w.Button.Enable()
+	case current == t.Recommended:
+		w.Button.SetText(fmt.Sprintf("Revert to %s", t.Default))
+		w.Button.Enable()
+	default:
+		w.Button.SetText(fmt.Sprintf("Set to %s", t.Recommended))
+		w.Button.Enable()
+	}
 }
 
-func (app *Config) refreshShMemContent() {
-	app.InfoLog.Println("Refreshing shmem data...")
-	if getShMemStatus() {
-		app.ShMemButton.Text = "Disable Shared Memory in THP"
-		app.ShMemText.Color = Green
-	} else {
-		app.ShMemButton.Text = "Enable Shared Memory in THP"
-		app.ShMemText.Color = Red
+func (app *Config) refreshAllTweaks() {
+	for _, t := range KernelTweaks {
+		app.refreshTweakContent(t)
 	}
-	app.ShMemButton.Refresh()
-	app.ShMemText.Refresh()
-
 }
 
-func (app *Config) refreshCompactionProactivenessContent() {
-	app.InfoLog.Println("Refreshing compaction proactiveness data...")
-	if getCompactionProactivenessStatus() {
-		app.CompactionProactivenessButton.Text = "Revert Compaction Proactiveness"
-		app.CompactionProactivenessText.Color = Green
-	} else {
-		app.CompactionProactivenessButton.Text = "Set Compaction Proactiveness"
-		app.CompactionProactivenessText.Color = Red
+func (app *Config) refreshSchedulerContent() {
+	if app.SchedulerText == nil || app.SchedulerButton == nil {
+		return
 	}
-	app.CompactionProactivenessButton.Refresh()
-	app.CompactionProactivenessText.Refresh()
+	if !isSchedExtSupported() {
+		app.SchedulerText.Text, app.SchedulerText.Color = "Not supported on this system", Gray
+		app.SchedulerButton.SetText("Unavailable")
+		app.SchedulerButton.Disable()
+		app.SchedulerText.Refresh()
+		return
+	}
+	state, ops := getSchedExtState()
+	enabled := isScxEnabled()
+	switch {
+	case state == "enabled" && ops != "":
+		app.SchedulerText.Text, app.SchedulerText.Color = fmt.Sprintf("Active: %s (starts at boot: %v)", ops, enabled), Orange
+	case enabled:
+		app.SchedulerText.Text, app.SchedulerText.Color = "Enabled, but not running (check 'journalctl -u scx')", Red
+	default:
+		app.SchedulerText.Text, app.SchedulerText.Color = "Off (SteamOS default scheduler)", Gray
+	}
+	app.SchedulerText.Refresh()
+	app.SchedulerButton.Enable()
+	if enabled || isScxActive() {
+		app.SchedulerButton.SetText("Disable")
+	} else {
+		app.SchedulerButton.SetText("Enable")
+	}
 }
 
-func (app *Config) refreshDefragContent() {
-	app.InfoLog.Println("Refreshing defragmentation data...")
-	if getDefragStatus() {
-		app.DefragButton.Text = "Enable Huge Page Defragmentation"
-		app.DefragText.Color = Green
-	} else {
-		app.DefragButton.Text = "Disable Huge Page Defragmentation"
-		app.DefragText.Color = Red
+// levelColor maps a status level to a text color.
+func levelColor(level StatusLevel) color.Color {
+	switch level {
+	case LevelGood:
+		return Green
+	case LevelWarn:
+		return Orange
+	case LevelBad:
+		return Red
 	}
-	app.DefragButton.Refresh()
-	app.DefragText.Refresh()
+	return theme.ForegroundColor()
 }
 
-func (app *Config) refreshPageLockUnfairnessContent() {
-	app.InfoLog.Println("Refreshing page lock unfairness data...")
-	if getPageLockUnfairnessStatus() {
-		app.PageLockUnfairnessButton.Text = "Revert Page Lock Unfairness"
-		app.PageLockUnfairnessText.Color = Green
-	} else {
-		app.PageLockUnfairnessButton.Text = "Set Page Lock Unfairness"
-		app.PageLockUnfairnessText.Color = Red
+// statusLayoutKey identifies the structure (sections and labels) of the status overview.
+func statusLayoutKey(sections []StatusSection) string {
+	var b strings.Builder
+	for _, section := range sections {
+		b.WriteString(section.Title + "|")
+		for _, row := range section.Rows {
+			b.WriteString(row.Label + ";")
+		}
 	}
-	app.PageLockUnfairnessButton.Refresh()
-	app.PageLockUnfairnessText.Refresh()
+	return b.String()
+}
+
+// refreshStatusContent updates the status tab. Values are updated in place; the cards are only rebuilt when the
+// structure changes (e.g. a microSD card is inserted), so the scroll position stays put during auto-refresh.
+func (app *Config) refreshStatusContent() {
+	if app.StatusContainer == nil {
+		return
+	}
+	app.StatusMutex.Lock()
+	defer app.StatusMutex.Unlock()
+
+	info := GetSystemInfo()
+	sections := BuildStatusSections(info, app.SteamDataSizes)
+	key := statusLayoutKey(sections)
+
+	if key != app.StatusLayoutKey || app.StatusValues == nil {
+		app.StatusValues = map[string]*canvas.Text{}
+		app.StatusContainer.Objects = nil
+		for _, section := range sections {
+			form := container.New(layout.NewFormLayout())
+			for _, row := range section.Rows {
+				value := canvas.NewText(row.Value, levelColor(row.Level))
+				app.StatusValues[section.Title+"/"+row.Label] = value
+				form.Add(widget.NewLabelWithStyle(row.Label, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+				form.Add(container.NewHBox(value))
+			}
+			app.StatusContainer.Add(widget.NewCard(section.Title, "", form))
+		}
+		app.StatusLayoutKey = key
+		app.StatusContainer.Refresh()
+		return
+	}
+
+	for _, section := range sections {
+		for _, row := range section.Rows {
+			value := app.StatusValues[section.Title+"/"+row.Label]
+			if value == nil {
+				continue
+			}
+			c := levelColor(row.Level)
+			if value.Text != row.Value || value.Color != c {
+				value.Text = row.Value
+				value.Color = c
+				value.Refresh()
+			}
+		}
+	}
 }
 
 func (app *Config) refreshVRAMContent() {
@@ -314,13 +409,10 @@ func (app *Config) refreshVRAMContent() {
 	vram, err := getVRAMValue()
 	if err != nil || vram == 0 {
 		CryoUtils.ErrorLog.Println(err)
-		vramStr := fmt.Sprintf("Current VRAM: Unknown")
-		app.VRAMText.Text = vramStr
+		app.VRAMText.Text = "Current VRAM: Unknown"
 		app.VRAMText.Color = Gray
 	} else {
-		humanVRAMSize := getHumanVRAMSize(vram)
-		vramStr := fmt.Sprintf("Current VRAM: %s", humanVRAMSize)
-		app.VRAMText.Text = vramStr
+		app.VRAMText.Text = fmt.Sprintf("Current VRAM: %s", getHumanVRAMSize(vram))
 		if vram == RecommendedVRAM {
 			app.VRAMText.Color = Green
 		} else {
@@ -334,10 +426,9 @@ func (app *Config) refreshVRAMContent() {
 func (app *Config) refreshAllContent() {
 	app.refreshSwapContent()
 	app.refreshSwappinessContent()
-	app.refreshHugePagesContent()
-	app.refreshCompactionProactivenessContent()
-	app.refreshShMemContent()
-	app.refreshDefragContent()
-	app.refreshPageLockUnfairnessContent()
+	app.refreshAllTweaks()
+	app.refreshSchedulerContent()
 	app.refreshVRAMContent()
+	app.refreshStatusContent()
+	app.refreshBetaBanner()
 }

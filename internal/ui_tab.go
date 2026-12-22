@@ -17,14 +17,60 @@
 package internal
 
 import (
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
-	"strconv"
-	"strings"
 )
+
+// experimentalLabel returns an orange "EXPERIMENTAL" marker.
+func experimentalLabel() *canvas.Text {
+	t := canvas.NewText(strings.TrimSpace(ExperimentalTag), Orange)
+	t.TextStyle.Bold = true
+	return t
+}
+
+// categoryLabel returns a colored marker for a software category.
+func categoryLabel(c SoftwareCategory) *canvas.Text {
+	var t *canvas.Text
+	switch c {
+	case CategoryRecommended:
+		t = canvas.NewText("RECOMMENDED", Green)
+	case CategoryExperimental:
+		return experimentalLabel()
+	default:
+		t = canvas.NewText("OPTIONAL", Gray)
+	}
+	t.TextStyle.Bold = true
+	return t
+}
+
+// runWithProgress shows a modal while fn runs, then shows either the error or the success message.
+func runWithProgress(title string, details fyne.CanvasObject, fn func() error, success string) {
+	content := container.NewVBox(canvas.NewText(title, White))
+	if details != nil {
+		content.Add(details)
+	}
+	content.Add(widget.NewProgressBarInfinite())
+	modal := widget.NewModalPopUp(content, CryoUtils.MainWindow.Canvas())
+	modal.Show()
+	renewSudoAuth()
+	err := fn()
+	modal.Hide()
+	CryoUtils.refreshAllContent()
+	if err != nil {
+		presentErrorInUI(err, CryoUtils.MainWindow)
+		return
+	}
+	dialog.ShowInformation("Success!", success, CryoUtils.MainWindow)
+}
 
 // Home tab for "recommended" and "default" buttons
 func (app *Config) homeTab() *fyne.Container {
@@ -36,87 +82,128 @@ func (app *Config) homeTab() *fyne.Container {
 		"settings individually.", White)
 	subheadingText.TextSize = SubHeadingTextSize
 
-	availableSpace, err := getFreeSpace("/home")
+	chosenSize, err := getRecommendedSwapSizeForDevice()
 	if err != nil {
 		presentErrorInUI(err, app.MainWindow)
 	}
-	var chosenSize string
-	if availableSpace < RecommendedSwapSizeBytes {
-		availableSizes, _ := getAvailableSwapSizes()
-		chosenSize = strings.Fields(availableSizes[len(availableSizes)-1])[0]
-	} else {
-		chosenSize = strconv.Itoa(RecommendedSwapSize)
-	}
 
-	actionText := widget.NewLabel(
-		"Swap: " + chosenSize + "GB\n" +
-			"Swappiness: " + RecommendedSwappiness + "\n" +
-			"HugePages: Enabled\n" +
-			"Compaction Proactivenes: " + RecommendedCompactionProactiveness + "\n" +
-			"HugePage Defragmentation: Disabled\n" +
-			"Page Lock Unfairness: " + RecommendedPageLockUnfairness + "\n" +
-			"Shared Memory in Huge Pages: Enabled")
+	swappinessNote := ""
+	if isZramActive() {
+		swappinessNote = " (zram active)"
+	}
+	actionText := widget.NewLabel(fmt.Sprintf(
+		"Swap file: %dGB, Swappiness: %s%s\n"+
+			"Transparent Huge Pages + Shared Memory in THP (SteamOS defaults)\n"+
+			"Experimental tweaks are NOT applied, see the Tweaks tab.",
+		chosenSize, getRecommendedSwappiness(), swappinessNote))
 
 	recommendedButton := widget.NewButton("Recommended", func() {
-		progressGroup := container.NewVBox(
-			canvas.NewText("Applying recommended settings...", White),
-			actionText,
-			widget.NewProgressBarInfinite())
-		modal := widget.NewModalPopUp(progressGroup, CryoUtils.MainWindow.Canvas())
-		modal.Show()
-		renewSudoAuth()
-		err := UseRecommendedSettings()
-		if err != nil {
-			presentErrorInUI(err, CryoUtils.MainWindow)
-		}
-		modal.Hide()
-		app.refreshAllContent()
-		dialog.ShowInformation(
-			"Success!",
-			"Recommended settings applied!",
-			CryoUtils.MainWindow,
-		)
+		runWithProgress("Applying recommended settings...", widget.NewLabel(actionText.Text), UseRecommendedSettings,
+			"Recommended settings applied!")
 	})
 	stockButton := widget.NewButton("Stock", func() {
-		progressText := canvas.NewText("Reverting to stock settings...", White)
-		progressBar := widget.NewProgressBarInfinite()
-		progressGroup := container.NewVBox(progressText, progressBar)
-		modal := widget.NewModalPopUp(progressGroup, CryoUtils.MainWindow.Canvas())
-		modal.Show()
-		renewSudoAuth()
-		err := UseStockSettings()
-		if err != nil {
-			presentErrorInUI(err, CryoUtils.MainWindow)
-		}
-		modal.Hide()
-		app.refreshAllContent()
-		dialog.ShowInformation(
-			"Success!",
-			"Stock settings applied!",
-			CryoUtils.MainWindow,
-		)
+		runWithProgress("Reverting to stock settings...", nil, UseStockSettings,
+			"Stock SteamOS settings applied!")
 	})
 
-	recommendedSettings := widget.NewCard("Recommended Settings", "Set all settings to "+
-		"CryoByte33's recommendations.", recommendedButton)
-	stockSettings := widget.NewCard("Stock Settings", "Reset all settings to Valve defaults, excludes "+
-		"'Game Data' tab/locations.", stockButton)
+	recommendedSettings := widget.NewCard("Recommended Settings", "Only settings with a proven benefit.",
+		container.NewVBox(actionText, recommendedButton))
+	stockSettings := widget.NewCard("Stock Settings", "Reset everything to SteamOS defaults, excludes "+
+		"'Storage' locations.", stockButton)
+
+	app.BetaBanner = container.NewVBox()
+	app.refreshBetaBanner()
 
 	homeVBox := container.NewVBox(
 		welcomeText,
 		subheadingText,
+		app.BetaBanner,
 		recommendedSettings,
 		stockSettings,
 	)
 	app.HomeContainer = homeVBox
 
-	return homeVBox
+	return container.NewBorder(nil, nil, nil, nil, container.NewVScroll(homeVBox))
+}
+
+// Read-only overview of the system. Live values refresh automatically while the tab is visible.
+func (app *Config) statusTab() *fyne.Container {
+	app.StatusContainer = container.NewVBox()
+	refreshButton := widget.NewButtonWithIcon("Refresh", theme.ViewRefreshIcon(), func() {
+		app.updateSteamDataSizes()
+		app.refreshStatusContent()
+	})
+	copyButton := widget.NewButtonWithIcon("Copy report", theme.ContentCopyIcon(), func() {
+		app.MainWindow.Clipboard().SetContent(app.diagnosticReport())
+		dialog.ShowInformation("Report copied", "The diagnostic report is in the clipboard.\n"+
+			"It contains no serial numbers or account data.", app.MainWindow)
+	})
+	saveButton := widget.NewButtonWithIcon("Save report", theme.DocumentSaveIcon(), func() {
+		path, err := SaveDiagnosticReport(app.diagnosticReport())
+		if err != nil {
+			presentErrorInUI(err, app.MainWindow)
+			return
+		}
+		dialog.ShowInformation("Report saved", "Saved to:\n"+path, app.MainWindow)
+	})
+	app.refreshStatusContent()
+	app.updateSteamDataSizes()
+	buttons := container.NewGridWithColumns(3, refreshButton, copyButton, saveButton)
+	return container.NewBorder(nil, buttons, nil, nil, container.NewVScroll(app.StatusContainer))
+}
+
+// diagnosticReport builds the report with the storage sizes the status tab already calculated.
+func (app *Config) diagnosticReport() string {
+	app.StatusMutex.Lock()
+	sizes := app.SteamDataSizes
+	app.StatusMutex.Unlock()
+	// nil while still calculating: the report then says "calculating..." instead of blocking the UI.
+	return DiagnosticReport(sizes)
+}
+
+// updateSteamDataSizes calculates shader cache / prefix sizes in the background.
+func (app *Config) updateSteamDataSizes() {
+	go func() {
+		sizes := GetSteamDataSizes()
+		app.StatusMutex.Lock()
+		app.SteamDataSizes = &sizes
+		app.StatusMutex.Unlock()
+		app.refreshStatusContent()
+	}()
+}
+
+// startStatusAutoRefresh refreshes the status tab every few seconds while it is visible.
+func (app *Config) startStatusAutoRefresh() {
+	go func() {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			if app.StatusVisible {
+				app.refreshStatusContent()
+			}
+		}
+	}()
+}
+
+// betaBanner shows an orange notice on the home tab if a beta channel is active.
+func (app *Config) refreshBetaBanner() {
+	if app.BetaBanner == nil {
+		return
+	}
+	app.BetaBanner.Objects = nil
+	for _, w := range getBetaWarnings(getSteamClientChannel(), getSteamOSChannel(), isDeckyInstalled()) {
+		t := canvas.NewText(w, Orange)
+		t.TextStyle.Bold = true
+		app.BetaBanner.Add(t)
+	}
+	app.BetaBanner.Refresh()
 }
 
 // Swap tab for all swap-related tasks.
 func (app *Config) swapTab() *fyne.Container {
 	app.SwapText = canvas.NewText("Swap File Size: Unknown", Gray)
 	app.SwappinessText = canvas.NewText("Swappiness: Unknown", Gray)
+	app.ZramText = canvas.NewText("zram: Unknown", Gray)
 	// Main content including buttons to resize swap and change swappiness
 	swapResizeButton := widget.NewButton("Resize", func() {
 		swapSizeWindow()
@@ -127,14 +214,15 @@ func (app *Config) swapTab() *fyne.Container {
 		app.refreshSwappinessContent()
 	})
 
-	swapCard := widget.NewCard("Swap File", "Resize the swap file.", swapResizeButton)
-	swappinessCard := widget.NewCard("Swappiness", "Change the swappiness value.", swappinessChangeButton)
+	swapCard := widget.NewCard("Swap File", "Overflow when RAM and zram are full.", swapResizeButton)
+	swappinessCard := widget.NewCard("Swappiness", "With zram: keep 60. Without zram: 1.", swappinessChangeButton)
 
 	// Swap info gathering
 	app.refreshSwapContent()
 	app.refreshSwappinessContent()
 
-	app.SwapBar = container.NewGridWithColumns(2,
+	app.SwapBar = container.NewGridWithColumns(3,
+		container.NewCenter(app.ZramText),
 		container.NewCenter(app.SwapText),
 		container.NewCenter(app.SwappinessText))
 
@@ -149,9 +237,7 @@ func (app *Config) swapTab() *fyne.Container {
 		swappinessCard,
 	)
 
-	full := container.NewBorder(topBar, nil, nil, nil, swapVBox)
-
-	return full
+	return container.NewBorder(topBar, nil, nil, nil, container.NewVScroll(swapVBox))
 }
 
 // Game Data tab to move and delete prefixes and shadercache.
@@ -167,7 +253,7 @@ func (app *Config) storageTab() *fyne.Container {
 		modal.Hide()
 	})
 	cleanupDataButton := widget.NewButton("Clean", func() {
-		progressText := canvas.NewText("Calculating device status...", White)
+		progressText := canvas.NewText("Calculating device status (looking up game names)...", White)
 		progressBar := widget.NewProgressBarInfinite()
 		progressGroup := container.NewVBox(progressText, progressBar)
 		modal := widget.NewModalPopUp(progressGroup, CryoUtils.MainWindow.Canvas())
@@ -190,94 +276,77 @@ func (app *Config) storageTab() *fyne.Container {
 	return gameDataVBox
 }
 
-// Tab for non-swap, memory-related tweaks.
-func (app *Config) memoryTab() *fyne.Container {
-	app.HugePagesText = canvas.NewText("Huge Pages (THP)", Red)
-	app.ShMemText = canvas.NewText("Shared Memory in THP", Red)
-	app.CompactionProactivenessText = canvas.NewText("Compaction Proactiveness", Red)
-	app.DefragText = canvas.NewText("Defrag", Red)
-	app.PageLockUnfairnessText = canvas.NewText("Page Lock Unfairness", Red)
+// Tab for kernel tweaks and the experimental CPU scheduler.
+func (app *Config) tweaksTab() *fyne.Container {
+	app.TweakUI = map[string]*TweakWidgets{}
+	cards := container.NewVBox()
 
-	CryoUtils.HugePagesButton = widget.NewButton("Enable HugePages", func() {
+	intro := widget.NewLabel("Tweaks marked EXPERIMENTAL have no proven benefit on current SteamOS.\n" +
+		"Try them one at a time and compare. 'Stock' on the Home tab reverts everything.")
+	cards.Add(intro)
+
+	for _, tweak := range KernelTweaks {
+		t := tweak
+		w := &TweakWidgets{
+			Status: canvas.NewText("", Gray),
+		}
+		w.Button = widget.NewButton("", func() {
+			renewSudoAuth()
+			if err := t.Toggle(); err != nil {
+				presentErrorInUI(err, CryoUtils.MainWindow)
+			}
+			app.refreshTweakContent(t)
+		})
+		app.TweakUI[t.Key] = w
+
+		row := container.NewHBox()
+		if t.Experimental {
+			row.Add(experimentalLabel())
+		}
+		row.Add(w.Status)
+		content := container.NewVBox(
+			widget.NewLabel(t.Description),
+			container.NewBorder(nil, nil, nil, w.Button, row),
+		)
+		cards.Add(widget.NewCard(t.Name, "", content))
+		app.refreshTweakContent(t)
+	}
+
+	// Experimental CPU scheduler
+	app.SchedulerText = canvas.NewText("", Gray)
+	app.SchedulerButton = widget.NewButton("", func() {
+		if !isScxEnabled() && !isScxActive() {
+			dialog.ShowConfirm("Experimental CPU scheduler",
+				"This enables scx_lavd, the latency-focused scheduler developed for the Steam Deck.\n"+
+					"SteamOS ships it, but disabled. It may improve frame pacing, or make things worse.\n\n"+
+					"You can disable it here or with 'Stock' at any time. Continue?",
+				func(ok bool) {
+					if !ok {
+						return
+					}
+					renewSudoAuth()
+					if err := EnableScxScheduler(); err != nil {
+						presentErrorInUI(err, CryoUtils.MainWindow)
+					}
+					app.refreshSchedulerContent()
+				}, CryoUtils.MainWindow)
+			return
+		}
 		renewSudoAuth()
-		err := ToggleHugePages()
-		if err != nil {
+		if err := DisableScxScheduler(); err != nil {
 			presentErrorInUI(err, CryoUtils.MainWindow)
 		}
-		app.refreshHugePagesContent()
+		app.refreshSchedulerContent()
 	})
-
-	CryoUtils.ShMemButton = widget.NewButton("Enable Shared Memory in THP", func() {
-		renewSudoAuth()
-		err := ToggleShMem()
-		if err != nil {
-			presentErrorInUI(err, CryoUtils.MainWindow)
-		}
-		app.refreshShMemContent()
-	})
-
-	CryoUtils.CompactionProactivenessButton = widget.NewButton("Set Compaction Proactiveness", func() {
-		renewSudoAuth()
-		err := ToggleCompactionProactiveness()
-		if err != nil {
-			presentErrorInUI(err, CryoUtils.MainWindow)
-		}
-		app.refreshCompactionProactivenessContent()
-	})
-
-	CryoUtils.DefragButton = widget.NewButton("Disable Huge Page Defragmentation", func() {
-		renewSudoAuth()
-		err := ToggleDefrag()
-		if err != nil {
-			presentErrorInUI(err, CryoUtils.MainWindow)
-		}
-		app.refreshDefragContent()
-	})
-
-	CryoUtils.PageLockUnfairnessButton = widget.NewButton("Set Page Lock Unfairness", func() {
-		renewSudoAuth()
-		err := TogglePageLockUnfairness()
-		if err != nil {
-			presentErrorInUI(err, CryoUtils.MainWindow)
-		}
-		app.refreshPageLockUnfairnessContent()
-	})
-
-	app.refreshHugePagesContent()
-	app.refreshCompactionProactivenessContent()
-	app.refreshShMemContent()
-	app.refreshDefragContent()
-	app.refreshPageLockUnfairnessContent()
-
-	app.MemoryBar = container.NewGridWithColumns(5,
-		container.NewCenter(app.HugePagesText),
-		container.NewCenter(app.ShMemText),
-		container.NewCenter(app.CompactionProactivenessText),
-		container.NewCenter(app.DefragText),
-		container.NewCenter(app.PageLockUnfairnessText))
-	topBar := container.NewVBox(
-		container.NewGridWithRows(1),
-		container.NewGridWithRows(1, container.NewCenter(canvas.NewText("Current Tweak Status:", White))),
-		app.MemoryBar,
+	schedulerContent := container.NewVBox(
+		widget.NewLabel("sched_ext scheduler configured by SteamOS in /etc/default/scx (scx_lavd)."),
+		container.NewBorder(nil, nil, nil, app.SchedulerButton,
+			container.NewHBox(experimentalLabel(), app.SchedulerText)),
 	)
+	cards.Add(widget.NewCard("CPU Scheduler (LAVD)", "", schedulerContent))
+	app.refreshSchedulerContent()
 
-	hugePagesCard := widget.NewCard("Huge Pages", "Toggle huge pages", app.HugePagesButton)
-	shMemCard := widget.NewCard("Shared Memory in THP", "Toggle shared memory in THP", app.ShMemButton)
-	compactionProactivenessCard := widget.NewCard("Compaction Proactiveness", "Set compaction proactiveness", app.CompactionProactivenessButton)
-	defragCard := widget.NewCard("Huge Page Defragmentation", "Toggle huge page defragmentation", app.DefragButton)
-	pageLockUnfairnessCard := widget.NewCard("Page Lock Unfairness", "Set page lock unfairness", app.PageLockUnfairnessButton)
-
-	memoryVBox := container.NewVBox(
-		hugePagesCard,
-		shMemCard,
-		compactionProactivenessCard,
-		defragCard,
-		pageLockUnfairnessCard,
-	)
-	scroll := container.NewScroll(memoryVBox)
-	full := container.NewBorder(topBar, nil, nil, nil, scroll)
-
-	return full
+	return container.NewBorder(nil, nil, nil, nil, container.NewVScroll(cards))
 }
 
 func (app *Config) vramTab() *fyne.Container {
@@ -287,12 +356,11 @@ func (app *Config) vramTab() *fyne.Container {
 	app.refreshVRAMContent()
 
 	textHowTo := widget.NewLabel("1. Turn off the Steam Deck\n\n" +
-			"2. Press and hold the volume up button, press the power button, then release both\n\n" +
-			"3. Navigate to Setup Utility -> Advanced -> UMA Frame Buffer Size")
-	
+		"2. Press and hold the volume up button, press the power button, then release both\n\n" +
+		"3. Navigate to Setup Utility -> Advanced -> UMA Frame Buffer Size")
+
 	textRecommended := widget.NewLabelWithStyle("4G is the recommended setting for most situations", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	textWarning := widget.NewLabel("Please be aware that some games (RDR2) may experience degraded performance.")
-
 
 	textVBox := container.NewVBox(
 		textHowTo,
@@ -317,4 +385,110 @@ func (app *Config) vramTab() *fyne.Container {
 	full := container.NewBorder(topBar, nil, nil, nil, scroll)
 
 	return full
+}
+
+// Software tab: commonly recommended apps and plugins, with install status.
+func (app *Config) softwareTab() *fyne.Container {
+	list := container.NewVBox(widget.NewLabel(
+		"Flatpaks are installed for your user from Flathub, no password needed.\n" +
+			"Everything else opens its official website."))
+
+	var updaters []func()
+	for _, software := range RecommendedSoftware {
+		s := software
+		status := canvas.NewText("", Gray)
+		var button *widget.Button
+		installed := false
+
+		updateStatus := func() {
+			var text string
+			var level StatusLevel
+			if s.StatusFunc != nil {
+				installed, text, level = s.StatusFunc()
+			} else {
+				installed = s.IsInstalled()
+				text, level = "Not installed", LevelNormal
+				if installed {
+					text, level = "Installed", LevelGood
+				}
+			}
+			status.Text = text
+			status.Color = levelColor(level)
+			if level == LevelNormal {
+				status.Color = Gray
+			}
+			status.Refresh()
+
+			button.Enable()
+			switch {
+			case installed && s.ManageFunc != nil:
+				button.SetText("Open manager")
+			case installed:
+				button.SetText("Installed")
+				button.Disable()
+			case s.StatusFunc != nil && level == LevelBad && s.CanInstall():
+				button.SetText("Repair")
+			case s.CanInstall():
+				button.SetText("Install")
+			case s.URL != "":
+				button.SetText("Open website")
+			default:
+				button.SetText("Via Decky store")
+				button.Disable()
+			}
+		}
+
+		install := func() {
+			if s.InstallFunc != nil {
+				// Custom installers open their own windows, so don't block CryoUtilities.
+				if err := s.Install(); err != nil {
+					presentErrorInUI(err, CryoUtils.MainWindow)
+				}
+				return
+			}
+			runWithProgress("Installing "+s.Name+"...", nil, s.Install, s.Name+" was installed!")
+			updateStatus()
+		}
+
+		button = widget.NewButton("", func() {
+			switch {
+			case installed && s.ManageFunc != nil:
+				if err := s.ManageFunc(); err != nil {
+					presentErrorInUI(err, CryoUtils.MainWindow)
+				}
+			case s.CanInstall() && s.Warning != "":
+				dialog.ShowConfirm(strings.TrimSpace(ExperimentalTag)+": "+s.Name, s.Warning, func(ok bool) {
+					if ok {
+						install()
+					}
+				}, CryoUtils.MainWindow)
+			case s.CanInstall():
+				install()
+			case s.URL != "":
+				u, err := url.Parse(s.URL)
+				if err == nil {
+					err = CryoUtils.App.OpenURL(u)
+				}
+				if err != nil {
+					presentErrorInUI(err, CryoUtils.MainWindow)
+				}
+			}
+		})
+		updateStatus()
+		updaters = append(updaters, updateStatus)
+
+		content := container.NewVBox(
+			widget.NewLabel(s.Description),
+			container.NewBorder(nil, nil, nil, button, container.NewHBox(categoryLabel(s.Category), status)),
+		)
+		list.Add(widget.NewCard(s.Name, "", content))
+	}
+
+	refresh := widget.NewButtonWithIcon("Refresh status", theme.ViewRefreshIcon(), func() {
+		for _, update := range updaters {
+			update()
+		}
+	})
+
+	return container.NewBorder(nil, refresh, nil, nil, container.NewVScroll(list))
 }
