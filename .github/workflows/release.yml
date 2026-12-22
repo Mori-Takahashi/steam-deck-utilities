@@ -1,6 +1,9 @@
 name: Main
 
-on: push
+on:
+  push:
+  # Allows starting a release build by hand from the Actions tab.
+  workflow_dispatch:
 
 # Forks get a read-only token by default, creating releases needs write access.
 permissions:
